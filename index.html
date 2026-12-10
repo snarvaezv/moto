@@ -7,7 +7,12 @@
 <link rel="icon" href="icon-512.png" type="image/png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<!-- Las fuentes cargan sin bloquear: si no hay señal, la app abre con la letra del sistema -->
+<link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="NX-190">
+<meta name="theme-color" content="#E2001A">
+<link rel="manifest" href="manifest.webmanifest">
 <style>
   :root{
     --honda-red: #E2001A;
@@ -391,7 +396,11 @@
 <script>
   const API_URL = "https://script.google.com/macros/s/AKfycbxoE-i7rJwBPr_KH7yUNBmOrJn9hB2F0uzUBKUbirQVA9pvXyc9rdHzdel6ij6S8r7GhA/exec";
 
-  let DATA = { config: {}, tanqueos: [], odometro: [], mantenimientos: [] };
+  // SERVER: lo último que llegó del Sheet (también guardado en el celular).
+  // DATA: lo que se muestra = SERVER + registros guardados en el celular que faltan por enviar.
+  let SERVER = { config: {}, tanqueos: [], odometro: [], mantenimientos: [] };
+  let DATA = SERVER;
+  let notaConexion = '';
 
   const REPUESTOS = [
     { nombre: 'Llantas', key: 'VidaUtilLlantas' },
@@ -579,7 +588,7 @@
           ? 'Ya deberías estar por tanquear'
           : `¿Ya tanqueaste? Último registro: ${prox.ultimo.fecha ? prox.ultimo.fecha.getDate() + ' ' + MESES[prox.ultimo.fecha.getMonth()] + ' · ' : ''}${fmtInt(prox.ultimo.km)} km`;
     }
-    document.getElementById('heroNote').textContent = '*Estimado con precio de referencia $/galón (configurable)';
+    document.getElementById('heroNote').textContent = notaConexion || '*Estimado con precio de referencia $/galón (configurable)';
   }
 
   function renderHistorial(containerId, lista, textoFn, fechaFn){
@@ -740,24 +749,81 @@
     return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
   }
 
+  /* ---------- Datos guardados en el celular ---------- */
+  const CACHE_KEY = 'nx190_datos';
+  const PEND_KEY = 'nx190_pendientes';
+
+  function leerCache(){
+    try{ return JSON.parse(localStorage.getItem(CACHE_KEY)); }catch(e){ return null; }
+  }
+  function guardarCache(data){
+    try{ localStorage.setItem(CACHE_KEY, JSON.stringify({ fecha: new Date().toISOString(), data })); }catch(e){}
+  }
+  function leerPendientes(){
+    let lista;
+    try{ lista = JSON.parse(localStorage.getItem(PEND_KEY)) || []; }catch(e){ return []; }
+    // Pendientes de la versión anterior no traían id ni base: se completan una sola vez.
+    if(lista.some(p => !p.id || p.base === undefined)){
+      lista = lista.map((p,i) => ({ ...p, id: p.id || 'v1-' + i + '-' + Date.now(), base: p.base === undefined ? 0 : p.base }));
+      try{ localStorage.setItem(PEND_KEY, JSON.stringify(lista)); }catch(e){}
+    }
+    return lista;
+  }
+
+  // Une lo del Sheet con lo pendiente, para que los cálculos ya incluyan lo registrado sin señal.
+  function mezclar(){
+    const d = { ...SERVER, config: SERVER.config || {} };
+    Object.values(TIPOS).forEach(t => { d[t.lista] = [...(SERVER[t.lista]||[])]; });
+    leerPendientes().forEach(p => { const t = TIPOS[p.tipo]; if(t) d[t.lista].push({ ...p.fields }); });
+    DATA = d;
+  }
+  function refrescar(){
+    mezclar();
+    render();
+    renderPendientes();
+  }
+
+  function escribirPendientes(lista){
+    try{
+      localStorage.setItem(PEND_KEY, JSON.stringify(lista));
+    }catch(e){
+      alert('No se pudo guardar en el celular. Anota el dato para no perderlo.');
+    }
+    refrescar();
+  }
+
+  function fechaHoraCorta(iso){
+    const d = new Date(iso);
+    if(isNaN(d.getTime())) return '';
+    return d.getDate() + ' ' + MESES[d.getMonth()] + ', ' + d.toLocaleTimeString('es-CO', { hour:'numeric', minute:'2-digit' });
+  }
+
+  /* ---------- Conexión con el Sheet ---------- */
   async function fetchData(){
     const dot = document.getElementById('connDot');
     dot.className = 'conn-dot loading';
     try{
       const res = await fetchWithTimeout(API_URL, {}, 20000);
-      DATA = await res.json();
-      render();
+      const json = await res.json();
+      if(!json || !Array.isArray(json.tanqueos)) throw new Error('Respuesta inesperada del Sheet');
+      SERVER = json;
+      guardarCache(json);
+      notaConexion = '';
+      refrescar();
       dot.className = 'conn-dot ok';
       return true;
     }catch(err){
-      const msg = err.name === 'AbortError' ? 'El Sheet está tardando demasiado — intenta de nuevo' : 'No se pudo cargar el Sheet — revisa la conexión';
-      document.getElementById('heroNote').textContent = msg;
+      const cache = leerCache();
+      notaConexion = cache
+        ? `Sin conexión con el Sheet · datos guardados del ${fechaHoraCorta(cache.fecha)}`
+        : 'No se pudo cargar el Sheet — revisa la señal';
       dot.className = 'conn-dot error';
+      refrescar();
       return false;
     }
   }
 
-  /* ---------- Guardado verificado ---------- */
+  /* ---------- Guardado: primero en el celular, después al Sheet ---------- */
   // Cada tipo: en qué lista del Sheet queda, qué campos son obligatorios y cómo reconocer el registro.
   const TIPOS = {
     tanqueo:       { lista: 'tanqueos',       nombre: 'Tanqueo',       obligatorios: ['Fecha','Odometro','ValorGastado'], clave: ['Odometro','ValorGastado'] },
@@ -765,8 +831,7 @@
     mantenimiento: { lista: 'mantenimientos', nombre: 'Mantenimiento', obligatorios: ['Fecha','Odometro'],                clave: ['Odometro'] }
   };
   const CAMPOS_NUMERICOS = ['Odometro','Km','ValorGastado','Valor'];
-  const PEND_KEY = 'nx190_pendientes';
-  let guardando = false;
+  let sincronizando = false;
 
   // Acepta "45.000", "45,000" o "45000": deja solo los dígitos.
   function limpiarNumero(v){ return String(v||'').replace(/[^\d]/g, ''); }
@@ -774,18 +839,11 @@
   // Cuántas filas del Sheet coinciden con el registro (para confirmar que quedó guardado).
   function contarCoincidencias(tipo, fields){
     const t = TIPOS[tipo];
-    return (DATA[t.lista]||[]).filter(r => t.clave.every(c =>
+    return (SERVER[t.lista]||[]).filter(r => t.clave.every(c =>
       CAMPOS_NUMERICOS.includes(c) ? num(r[c]) === num(fields[c]) : String(r[c]||'') === String(fields[c]||'')
     )).length;
   }
 
-  function leerPendientes(){
-    try{ return JSON.parse(localStorage.getItem(PEND_KEY)) || []; }catch(e){ return []; }
-  }
-  function escribirPendientes(lista){
-    try{ localStorage.setItem(PEND_KEY, JSON.stringify(lista)); }catch(e){}
-    renderPendientes();
-  }
   function renderPendientes(){
     const lista = leerPendientes();
     document.getElementById('pendientesBar').hidden = !lista.length;
@@ -795,24 +853,40 @@
                   : p.tipo === 'odometro' ? `${fmtInt(p.fields.Km)} km`
                   : `${p.fields.Item} · ${fmtInt(p.fields.Odometro)} km`;
     document.getElementById('pendientesText').textContent = lista.length === 1
-      ? `⚠️ ${TIPOS[p.tipo].nombre} sin guardar en el Sheet: ${detalle} (${fmtDate(toDate(p.fields.Fecha))})`
-      : `⚠️ ${lista.length} registros sin guardar en el Sheet`;
+      ? `📱 ${TIPOS[p.tipo].nombre} guardado en el celular, falta enviarlo al Sheet: ${detalle}`
+      : `📱 ${lista.length} registros guardados en el celular, falta enviarlos al Sheet`;
   }
 
-  // Envía, recarga el Sheet y confirma que el registro aparece. Devuelve true solo si quedó guardado.
-  async function enviarYVerificar(tipo, fields){
-    const antes = contarCoincidencias(tipo, fields);
+  // Envía los registros pendientes uno por uno y confirma en el Sheet que quedaron.
+  // Si un registro ya aparece en el Sheet (p. ej. se guardó pero falló la respuesta), no se reenvía.
+  async function sincronizarPendientes(){
+    if(sincronizando || !leerPendientes().length) return;
+    sincronizando = true;
+    const btn = document.getElementById('btnReintentarPend');
+    btn.disabled = true; btn.textContent = 'Enviando…';
     try{
-      await fetchWithTimeout(API_URL, { method: 'POST', body: new URLSearchParams({ tipo, ...fields }) }, 20000);
-    }catch(err){
-      // Si falla la respuesta (p. ej. por la red), igual puede haberse guardado: se verifica abajo.
+      if(!await fetchData()) return;
+      while(true){
+        const p = leerPendientes()[0];
+        if(!p) break;
+        if(contarCoincidencias(p.tipo, p.fields) <= p.base){
+          try{
+            await fetchWithTimeout(API_URL, { method: 'POST', body: new URLSearchParams({ tipo: p.tipo, ...p.fields }) }, 20000);
+          }catch(err){
+            // La respuesta pudo fallar aunque se haya guardado: se verifica al recargar.
+          }
+          if(!await fetchData()) break;
+          if(contarCoincidencias(p.tipo, p.fields) <= p.base) break;
+        }
+        escribirPendientes(leerPendientes().filter(x => x.id !== p.id));
+      }
+    }finally{
+      sincronizando = false;
+      btn.disabled = false; btn.textContent = 'Reintentar';
     }
-    if(!await fetchData()) return false;
-    return contarCoincidencias(tipo, fields) > antes;
   }
 
   async function postEntry(tipo, fields, btnId, idsALimpiar){
-    if(guardando) return;
     const btn = document.getElementById(btnId);
     const original = btn.textContent;
     CAMPOS_NUMERICOS.forEach(c => { if(c in fields) fields[c] = limpiarNumero(fields[c]); });
@@ -822,37 +896,26 @@
       setTimeout(() => { btn.textContent = original; }, 2200);
       return;
     }
-    guardando = true;
+    if(btn.disabled) return;
     btn.disabled = true;
+    // 1) Primero queda en el celular: así nunca se pierde, haya o no señal.
+    //    "base" = cuántas filas iguales había en el Sheet, para saber luego si ya llegó.
+    escribirPendientes([...leerPendientes(), {
+      id: Date.now() + '-' + Math.random().toString(36).slice(2, 7),
+      tipo, fields, base: contarCoincidencias(tipo, fields)
+    }]);
+    (idsALimpiar||[]).forEach(id => { document.getElementById(id).value = ''; });
     btn.textContent = 'Guardando…';
     try{
-      if(await enviarYVerificar(tipo, fields)){
-        btn.textContent = 'Guardado ✓';
-        (idsALimpiar||[]).forEach(id => { document.getElementById(id).value = ''; });
-      }else{
-        escribirPendientes([...leerPendientes(), { tipo, fields }]);
-        btn.textContent = 'No se guardó en el Sheet';
-      }
+      // 2) Después se envía al Sheet y se confirma.
+      await sincronizarPendientes();
+      btn.textContent = leerPendientes().length ? 'Guardado en el celular ✓' : 'Guardado ✓';
     }finally{
-      guardando = false;
       setTimeout(() => { btn.textContent = original; btn.disabled = false; }, 2200);
     }
   }
 
-  document.getElementById('btnReintentarPend').addEventListener('click', async () => {
-    if(guardando) return;
-    const btn = document.getElementById('btnReintentarPend');
-    guardando = true; btn.disabled = true; btn.textContent = 'Enviando…';
-    try{
-      const quedan = [];
-      for(const p of leerPendientes()){
-        if(!await enviarYVerificar(p.tipo, p.fields)) quedan.push(p);
-      }
-      escribirPendientes(quedan);
-    }finally{
-      guardando = false; btn.disabled = false; btn.textContent = 'Reintentar';
-    }
-  });
+  document.getElementById('btnReintentarPend').addEventListener('click', sincronizarPendientes);
 
   document.getElementById('btnDescartarPend').addEventListener('click', () => {
     const n = leerPendientes().length;
@@ -860,6 +923,10 @@
       escribirPendientes([]);
     }
   });
+
+  // Al volver la señal, o al volver a abrir la app, se envía lo pendiente.
+  window.addEventListener('online', sincronizarPendientes);
+  document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') sincronizarPendientes(); });
 
   document.getElementById('btnTanqueo').addEventListener('click', () => {
     postEntry('tanqueo', {
@@ -890,8 +957,21 @@
     }, 'btnMantenimiento', ['manOdometro','manValor','manNota']);
   });
 
-  renderPendientes();
-  fetchData();
+  /* ---------- Arranque ---------- */
+  // 1) Al instante: lo último guardado en el celular (no espera la señal).
+  const cacheInicial = leerCache();
+  if(cacheInicial && cacheInicial.data){
+    SERVER = cacheInicial.data;
+    notaConexion = 'Actualizando…';
+  }
+  refrescar();
+  // 2) En segundo plano: datos frescos del Sheet y envío de lo pendiente.
+  fetchData().then(ok => { if(ok) sincronizarPendientes(); });
+
+  // App instalable que abre sin señal (guarda la app en el celular).
+  if('serviceWorker' in navigator){
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
 </script>
 </body>
 </html>
