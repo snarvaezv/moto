@@ -185,6 +185,9 @@
   .history-row{ display:flex; justify-content:space-between; padding: 10px 2px; border-bottom: 1px solid var(--line); font-size: 13px; }
   .history-row:last-child{ border-bottom:none; }
   .history-date{ color: var(--grey-mid); }
+  .tag-est{ font-size: 11px; color: var(--grey-mid); font-style: italic; }
+  .history-row.hueco{ display:block; color:#8A5A00; background:#FFF4E5; border-radius:8px; border-bottom:none; margin: 4px 0; padding: 8px 10px; font-size: 12.5px; }
+  .form-hint{ font-size: 12px; color: var(--grey-mid); margin-top: 8px; text-align:center; }
 
   /* ---- Gráfica km acumulado ---- */
   .km-chart{ margin-top: 22px; border:1px solid var(--line); border-radius: var(--radius); padding: 14px 14px 10px; }
@@ -299,6 +302,7 @@
     <div class="field"><label>Odómetro (km)</label><input type="text" inputmode="numeric" pattern="[0-9]*" id="tqOdometro" placeholder="27300"></div>
     <div class="field"><label>Valor gastado</label><input type="text" inputmode="numeric" pattern="[0-9]*" id="tqValor" placeholder="40000"></div>
     <button class="btn-primary" id="btnTanqueo">Guardar tanqueo</button>
+    <div class="form-hint">¿No anotaste el km o el valor? Déjalo vacío y la app lo estima.</div>
 
     <div class="history">
       <div class="section-title">Historial reciente</div>
@@ -474,45 +478,76 @@
     return (last.km - first.km) / days;
   }
   function suma(arr, campo){ return (arr||[]).reduce((s,x) => s + num(x[campo]), 0); }
-  // Combustible tanqueo a tanqueo: la gasolina de cada tanqueo paga los km recorridos
-  // desde el tanqueo anterior. Por eso se excluye el primer tanqueo y los km se cuentan
-  // solo entre el primer y el último tanqueo (la gasolina del último aún está en el tanque).
-  function tramoCombustible(){
-    const tq = (DATA.tanqueos||[])
-      .map(t => ({ km: num(t.Odometro), valor: num(t.ValorGastado) }))
-      .filter(t => t.km)
-      .sort((a,b) => a.km - b.km);
-    if(tq.length < 2) return null;
-    const km = tq[tq.length-1].km - tq[0].km;
-    if(km <= 0) return null;
-    const gasto = tq.slice(1).reduce((s,t) => s + t.valor, 0);
-    return { km, gasto };
+  /* ---------- Combustible ---------- */
+  // Km del odómetro en una fecha, a partir de todas las lecturas (odómetro, tanqueos, mantenimientos):
+  // la lectura de ese día, o interpolada entre la anterior y la siguiente, o proyectada con el km/día.
+  function kmEnFecha(fecha){
+    const pts = odometerPoints();
+    if(!fecha || !pts.length) return null;
+    const t = fecha.getTime();
+    const mismoDia = pts.filter(p => p.fecha.getTime() === t);
+    if(mismoDia.length) return Math.max(...mismoDia.map(p => p.km));
+    const antes = pts.filter(p => p.fecha.getTime() < t).pop();
+    const despues = pts.find(p => p.fecha.getTime() > t);
+    if(antes && despues){
+      const f = (t - antes.fecha.getTime()) / (despues.fecha.getTime() - antes.fecha.getTime());
+      return Math.round(antes.km + f * (despues.km - antes.km));
+    }
+    if(antes && kmPerDay() > 0) return Math.round(antes.km + kmPerDay() * (t - antes.fecha.getTime()) / 86400000);
+    return null;
   }
+
+  // Analiza los tanqueos tanqueo a tanqueo: la gasolina de cada tanqueo paga los km recorridos
+  // desde el anterior (el primero no cuenta; la gasolina del último aún está en el tanque).
+  // - Tanqueo sin km: se estima con las lecturas del odómetro de esa fecha.
+  // - Tanqueo sin valor: no cuenta para el $/km; su valor se estima con el $/km.
+  // - Tramo mucho más largo de lo normal (> 1,5 veces el típico): casi seguro falta un tanqueo
+  //   en medio, así que se deja por fuera del $/km y se avisa en el historial.
+  function analizarTanqueos(){
+    const lista = (DATA.tanqueos||[]).map(t => {
+      const fecha = toDate(t.Fecha);
+      const kmReal = num(t.Odometro), valorReal = num(t.ValorGastado);
+      const km = kmReal || kmEnFecha(fecha);
+      return { fecha, km, kmEst: !kmReal, valor: valorReal || null, valorEst: false };
+    }).filter(t => t.km).sort((a,b) => a.km - b.km || (a.fecha||0) - (b.fecha||0));
+
+    const tramos = [];
+    for(let i = 1; i < lista.length; i++) tramos.push({ desde: lista[i-1], hasta: lista[i], km: lista[i].km - lista[i-1].km });
+    const conValor = tramos.filter(t => t.km > 0 && t.hasta.valor).map(t => t.km).sort((a,b) => a - b);
+    const tipico = conValor.length >= 3 ? conValor[Math.floor((conValor.length - 1) / 2)] / 2 + conValor[Math.ceil((conValor.length - 1) / 2)] / 2 : 0;
+    const huecos = [];
+    let km = 0, gasto = 0;
+    tramos.forEach(t => {
+      if(tipico && t.km > tipico * 1.5){ huecos.push(t); return; }
+      if(t.km > 0 && t.hasta.valor){ km += t.km; gasto += t.hasta.valor; }
+    });
+    const costoKm = km > 0 ? gasto / km : 0;
+    tramos.forEach(t => {
+      if(!t.hasta.valor && costoKm && t.km > 0){ t.hasta.valor = Math.round(t.km * costoKm / 100) * 100; t.hasta.valorEst = true; }
+    });
+    return { lista, huecos, costoKm, km, gasto };
+  }
+
   // Próxima tanqueada: los km que rinde el último tanqueo según el $/km actual.
   // Se ajusta solo a medida que cambia el consumo o el monto que se echa.
   function proximaTanqueada(){
-    const costoKm = costoPorKmCombustible();
-    const ultimo = (DATA.tanqueos||[])
-      .map(t => ({ km: num(t.Odometro), valor: num(t.ValorGastado), fecha: toDate(t.Fecha) }))
-      .filter(t => t.km && t.valor)
-      .sort((a,b) => b.km - a.km)[0];
-    if(!costoKm || !ultimo) return null;
-    const km = Math.round((ultimo.km + ultimo.valor / costoKm) / 10) * 10;
+    const a = analizarTanqueos();
+    const ultimo = [...a.lista].reverse().find(t => t.valor);
+    if(!a.costoKm || !ultimo) return null;
+    const km = Math.round((ultimo.km + ultimo.valor / a.costoKm) / 10) * 10;
     const restanteKm = km - currentOdometer();
     const kmdia = kmPerDay();
     const fecha = kmdia > 0 && restanteKm > 0 ? new Date(Date.now() + (restanteKm / kmdia) * 86400000) : null;
     return { km, restanteKm, fecha, ultimo };
   }
   function costoPorKmCombustible(){
-    const tramo = tramoCombustible();
-    return tramo ? tramo.gasto / tramo.km : 0;
+    return analizarTanqueos().costoKm;
   }
   function kmPorGalonEstimado(){
     const precioGalon = num(DATA.config.PrecioReferenciaGalon);
-    const tramo = tramoCombustible();
-    if(!precioGalon || !tramo || !tramo.gasto) return 0;
-    const galones = tramo.gasto / precioGalon;
-    return tramo.km / galones;
+    const a = analizarTanqueos();
+    if(!precioGalon || !a.gasto) return 0;
+    return a.km / (a.gasto / precioGalon);
   }
 
   function ultimoRegistro(lista, filtro){
@@ -564,7 +599,7 @@
   function render(){
     renderHero();
     renderDashboard();
-    renderHistorial('tanqueoHistory', DATA.tanqueos, t => `${fmtInt(t.Odometro)} km · ${fmtMoney(t.ValorGastado)}`, t => t.Fecha);
+    renderTanqueoHistorial();
     renderHistorial('odometroHistory', DATA.odometro, o => `${fmtInt(o.Km)} km`, o => o.Fecha);
     renderKmChart();
     renderMantenimiento();
@@ -662,6 +697,21 @@
     plot.addEventListener('pointerdown', mostrar);
     plot.addEventListener('pointermove', mostrar);
     plot.addEventListener('pointerleave', ocultar);
+  }
+
+  function renderTanqueoHistorial(){
+    const el = document.getElementById('tanqueoHistory');
+    const a = analizarTanqueos();
+    if(!a.lista.length){ el.innerHTML = emptyMsg('Aún no hay registros'); return; }
+    const est = ' <span class="tag-est">(estimado)</span>';
+    const filas = [...a.lista].reverse().slice(0, 6);
+    el.innerHTML = filas.map(t => {
+      const hueco = a.huecos.find(h => h.hasta === t);
+      const fila = `<div class="history-row"><span>${fmtInt(t.km)} km${t.kmEst ? est : ''} · ${t.valor ? fmtMoney(t.valor) + (t.valorEst ? est : '') : 'valor ?'}</span><span class="history-date">${fmtDate(t.fecha)}</span></div>`;
+      return fila + (hueco
+        ? `<div class="history-row hueco">⚠️ Posible tanqueo sin registrar entre ${fmtDate(hueco.desde.fecha)} y ${fmtDate(hueco.hasta.fecha)} (${fmtInt(hueco.km)} km). Este tramo no se cuenta en el $/km.</div>`
+        : '');
+    }).join('');
   }
 
   function renderMantenimientoHistorial(){
@@ -826,7 +876,7 @@
   /* ---------- Guardado: primero en el celular, después al Sheet ---------- */
   // Cada tipo: en qué lista del Sheet queda, qué campos son obligatorios y cómo reconocer el registro.
   const TIPOS = {
-    tanqueo:       { lista: 'tanqueos',       nombre: 'Tanqueo',       obligatorios: ['Fecha','Odometro','ValorGastado'], clave: ['Odometro','ValorGastado'] },
+    tanqueo:       { lista: 'tanqueos',       nombre: 'Tanqueo',       obligatorios: ['Fecha'], alMenosUno: ['Odometro','ValorGastado'], clave: ['Odometro','ValorGastado'] },
     odometro:      { lista: 'odometro',       nombre: 'Odómetro',      obligatorios: ['Fecha','Km'],                      clave: ['Km'] },
     mantenimiento: { lista: 'mantenimientos', nombre: 'Mantenimiento', obligatorios: ['Fecha','Odometro'],                clave: ['Odometro'] }
   };
@@ -849,7 +899,7 @@
     document.getElementById('pendientesBar').hidden = !lista.length;
     if(!lista.length) return;
     const p = lista[0];
-    const detalle = p.tipo === 'tanqueo' ? `${fmtInt(p.fields.Odometro)} km · ${fmtMoney(p.fields.ValorGastado)}`
+    const detalle = p.tipo === 'tanqueo' ? `${p.fields.Odometro ? fmtInt(p.fields.Odometro) : '?'} km · ${p.fields.ValorGastado ? fmtMoney(p.fields.ValorGastado) : 'valor ?'}`
                   : p.tipo === 'odometro' ? `${fmtInt(p.fields.Km)} km`
                   : `${p.fields.Item} · ${fmtInt(p.fields.Odometro)} km`;
     document.getElementById('pendientesText').textContent = lista.length === 1
@@ -891,6 +941,8 @@
     const original = btn.textContent;
     CAMPOS_NUMERICOS.forEach(c => { if(c in fields) fields[c] = limpiarNumero(fields[c]); });
     const faltan = TIPOS[tipo].obligatorios.filter(c => !fields[c]);
+    const uno = TIPOS[tipo].alMenosUno;
+    if(uno && !uno.some(c => fields[c])) faltan.push('km o valor');
     if(faltan.length){
       btn.textContent = 'Completa: ' + faltan.join(', ').replace('ValorGastado','Valor');
       setTimeout(() => { btn.textContent = original; }, 2200);
